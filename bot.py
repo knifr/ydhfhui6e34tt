@@ -15,7 +15,7 @@ import mrmt_site as mrmt
 
 TG_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 GROQ_KEY = os.environ["GROQ_API_KEY"]
-GROQ_MODEL = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
 DEFAULT_GROUP = os.environ.get("DEFAULT_GROUP", "")
 NEWS_CHAT_IDS = [int(x) for x in os.environ.get("NEWS_CHAT_IDS", "").split(",") if x.strip()]
 NEWS_CHECK_MINUTES = int(os.environ.get("NEWS_CHECK_MINUTES", "15"))
@@ -26,6 +26,7 @@ MSK = timezone(timedelta(hours=3))
 
 HISTORY = defaultdict(list)      # chat_id -> последние сообщения
 GROUPS = {}                      # chat_id -> учебная группа
+PENDING_GROUP = set()            # чаты, где ждём название группы
 SUBSCRIBERS = set(NEWS_CHAT_IDS)  # кому слать новости
 BOT_USERNAME = ""
 BOT_ID = 0
@@ -91,26 +92,45 @@ def run_tool(name, args, chat_id):
 
 # ---------------------------------------------------------------- Groq
 
+MODELS = [GROQ_MODEL] + [m for m in ("openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b")
+                         if m != GROQ_MODEL]
+
+
 def groq_chat(messages, tools=None):
-    body = {"model": GROQ_MODEL, "messages": messages, "temperature": 0.5, "max_tokens": 1200}
-    if tools:
-        body["tools"] = tools
-        body["tool_choice"] = "auto"
-    for attempt in range(2):
-        r = requests.post(
-            "https://api.groq.com/openai/v1/chat/completions",
-            headers={"Authorization": f"Bearer {GROQ_KEY}"},
-            json=body, timeout=60,
-        )
-        if r.status_code == 429 and attempt == 0:
-            time.sleep(4)
-            continue
+    last = ""
+    for model in MODELS:
+        body = {"model": model, "messages": messages, "temperature": 0.5, "max_tokens": 1500}
+        if tools:
+            body["tools"] = tools
+            body["tool_choice"] = "auto"
+        for attempt in range(2):
+            r = requests.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={"Authorization": f"Bearer {GROQ_KEY}"},
+                json=body, timeout=60,
+            )
+            if r.status_code == 429 and attempt == 0:
+                time.sleep(4)
+                continue
+            break
+        if r.ok:
+            return r.json()
+        last = f"Groq {r.status_code} [{model}]: {r.text[:300]}"
+        print(last, flush=True)
+        if r.status_code in (401, 403):
+            break  # неверный ключ — другие модели не помогут
         if r.status_code == 400 and tools:
-            # модель иногда ломает формат вызова инструмента — пробуем без инструментов
-            return groq_chat(messages, tools=None)
-        r.raise_for_status()
-        return r.json()
-    raise RuntimeError("Groq: превышен лимит запросов")
+            # модель могла сломать формат вызова инструмента — пробуем без инструментов
+            body.pop("tools", None)
+            body.pop("tool_choice", None)
+            r = requests.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={"Authorization": f"Bearer {GROQ_KEY}"},
+                json=body, timeout=60,
+            )
+            if r.ok:
+                return r.json()
+    raise RuntimeError(last or "Groq: нет ответа")
 
 
 def ask_llm(chat_id, text):
@@ -139,7 +159,8 @@ def ask_llm(chat_id, text):
                 res = run_tool(c["function"]["name"], args, chat_id)
                 messages.append({"role": "tool", "tool_call_id": c["id"], "content": res[:12000]})
     except Exception as e:  # noqa: BLE001
-        answer = f"Что-то пошло не так ({type(e).__name__}). Попробуй чуть позже."
+        print("llm error:", repr(e), flush=True)
+        answer = f"Что-то пошло не так: {str(e)[:120] or type(e).__name__}. Попробуй чуть позже."
     hist.append({"role": "assistant", "content": answer})
     del hist[:-20]
     return answer
@@ -197,6 +218,11 @@ def handle_message(m):
     arg = arg.strip()
     mid = m.get("message_id")
 
+    if chat_id in PENDING_GROUP and not text.startswith("/"):
+        PENDING_GROUP.discard(chat_id)
+        GROUPS[chat_id] = text.upper()
+        return send(chat_id, f"Запомнил: группа {GROUPS[chat_id]}.")
+
     if cmd in ("/start", "/help"):
         return send(chat_id, HELP)
     if cmd == "/reset":
@@ -204,8 +230,9 @@ def handle_message(m):
         return send(chat_id, "Забыл всё, начнём заново.")
     if cmd == "/group":
         if not arg:
+            PENDING_GROUP.add(chat_id)
             return send(chat_id, f"Сейчас группа: {GROUPS.get(chat_id) or DEFAULT_GROUP or 'не задана'}. "
-                                 "Напиши, например: /group ЭТЭ-31")
+                                 "Напиши название группы следующим сообщением, например: ЭТЭ-31")
         GROUPS[chat_id] = arg.upper()
         return send(chat_id, f"Запомнил: группа {GROUPS[chat_id]}.")
     if cmd == "/subscribe":
